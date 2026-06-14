@@ -1,62 +1,228 @@
 // Package footballdata is the library behind the footballdata command line:
-// the HTTP client, request shaping, and the typed data models for footballdata.
+// the HTTP client, request shaping, and typed data models for the football-data.org API.
 //
 // The Client here is the spine every command shares. It sets a real
 // User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// transient failures (429 and 5xx) that any public API throws under load.
 package footballdata
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"strings"
+	"sync"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to footballdata. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "footballdata/dev (+https://github.com/tamnd/footballdata-cli)"
+// DefaultUserAgent identifies the client to football-data.org.
+const DefaultUserAgent = "footballdata-cli/0.1.0 (github.com/tamnd/footballdata-cli)"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at footballdata.com; change it once you
-// know the real endpoints you want to read.
-const Host = "footballdata.com"
+// Host is the API host.
+const Host = "api.football-data.org"
 
 // BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
+const BaseURL = "https://api.football-data.org/v4"
 
-// Client talks to footballdata over HTTP.
-type Client struct {
-	HTTP      *http.Client
+// Config holds the client configuration.
+type Config struct {
+	BaseURL   string
 	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
-	Rate    time.Duration
-	Retries int
-
-	last time.Time
+	Token     string // optional X-Auth-Token
+	Rate      time.Duration
+	Timeout   time.Duration
+	Retries   int
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
-func NewClient() *Client {
-	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
+// DefaultConfig returns sensible defaults for the free tier (10 req/min).
+func DefaultConfig() Config {
+	return Config{
+		BaseURL:   BaseURL,
 		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+		Token:     "",
+		Rate:      6 * time.Second, // 10 req/min = 1 req/6s
+		Timeout:   30 * time.Second,
+		Retries:   3,
 	}
 }
 
+// Client talks to football-data.org over HTTP.
+type Client struct {
+	cfg  Config
+	http *http.Client
+	mu   sync.Mutex
+	last time.Time
+}
+
+// NewClient returns a Client using DefaultConfig.
+func NewClient() *Client {
+	cfg := DefaultConfig()
+	return &Client{
+		cfg:  cfg,
+		http: &http.Client{Timeout: cfg.Timeout},
+	}
+}
+
+// NewClientWithConfig returns a Client using the given Config.
+func NewClientWithConfig(cfg Config) *Client {
+	if cfg.Timeout == 0 {
+		cfg.Timeout = 30 * time.Second
+	}
+	return &Client{
+		cfg:  cfg,
+		http: &http.Client{Timeout: cfg.Timeout},
+	}
+}
+
+// Competition is a football competition (league, cup, tournament).
+type Competition struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+	Code string `json:"code"`
+	Area string `json:"area"` // flattened from area.name
+	Type string `json:"type,omitempty"`
+}
+
+// Match is a single football match.
+type Match struct {
+	ID        int    `json:"id"`
+	UTCDate   string `json:"utc_date"`
+	Status    string `json:"status"`
+	Matchday  *int   `json:"matchday,omitempty"`
+	HomeTeam  string `json:"home_team"`
+	AwayTeam  string `json:"away_team"`
+	HomeScore *int   `json:"home_score,omitempty"`
+	AwayScore *int   `json:"away_score,omitempty"`
+	Winner    string `json:"winner,omitempty"` // HOME_TEAM, AWAY_TEAM, DRAW
+}
+
+// --- raw API response shapes ---
+
+type rawCompetition struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+	Code string `json:"code"`
+	Type string `json:"type"`
+	Area struct {
+		Name string `json:"name"`
+	} `json:"area"`
+}
+
+type competitionsResponse struct {
+	Count        int              `json:"count"`
+	Competitions []rawCompetition `json:"competitions"`
+}
+
+type rawTeam struct {
+	ID        int    `json:"id"`
+	Name      string `json:"name"`
+	ShortName string `json:"shortName"`
+	TLA       string `json:"tla"`
+}
+
+type rawScore struct {
+	Winner   string `json:"winner"`
+	FullTime struct {
+		Home *int `json:"home"`
+		Away *int `json:"away"`
+	} `json:"fullTime"`
+	HalfTime struct {
+		Home *int `json:"home"`
+		Away *int `json:"away"`
+	} `json:"halfTime"`
+}
+
+type rawMatch struct {
+	ID       int      `json:"id"`
+	UTCDate  string   `json:"utcDate"`
+	Status   string   `json:"status"`
+	Matchday *int     `json:"matchday"`
+	HomeTeam rawTeam  `json:"homeTeam"`
+	AwayTeam rawTeam  `json:"awayTeam"`
+	Score    rawScore `json:"score"`
+}
+
+type matchesResponse struct {
+	Matches []rawMatch `json:"matches"`
+}
+
+// Competitions returns all available competitions, optionally filtered by area name.
+// limit <= 0 means no limit.
+func (c *Client) Competitions(ctx context.Context, area string, limit int) ([]*Competition, error) {
+	body, err := c.Get(ctx, c.cfg.BaseURL+"/competitions")
+	if err != nil {
+		return nil, err
+	}
+
+	var resp competitionsResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode competitions: %w", err)
+	}
+
+	var out []*Competition
+	for _, rc := range resp.Competitions {
+		if area != "" && rc.Area.Name != area {
+			continue
+		}
+		out = append(out, &Competition{
+			ID:   rc.ID,
+			Name: rc.Name,
+			Code: rc.Code,
+			Area: rc.Area.Name,
+			Type: rc.Type,
+		})
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+// Matches returns matches for a competition. matchday <= 0 means all matchdays.
+// limit <= 0 means no limit.
+func (c *Client) Matches(ctx context.Context, code string, matchday, limit int) ([]*Match, error) {
+	u := c.cfg.BaseURL + "/competitions/" + code + "/matches"
+	if matchday > 0 {
+		u += fmt.Sprintf("?matchday=%d", matchday)
+	}
+
+	body, err := c.Get(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+
+	var resp matchesResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode matches: %w", err)
+	}
+
+	var out []*Match
+	for _, rm := range resp.Matches {
+		m := &Match{
+			ID:        rm.ID,
+			UTCDate:   rm.UTCDate,
+			Status:    rm.Status,
+			Matchday:  rm.Matchday,
+			HomeTeam:  rm.HomeTeam.Name,
+			AwayTeam:  rm.AwayTeam.Name,
+			HomeScore: rm.Score.FullTime.Home,
+			AwayScore: rm.Score.FullTime.Away,
+			Winner:    rm.Score.Winner,
+		}
+		out = append(out, m)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
 // Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
+// to the client's settings.
 func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	for attempt := 0; attempt <= c.cfg.Retries; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
@@ -82,9 +248,12 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("User-Agent", c.cfg.UserAgent)
+	if c.cfg.Token != "" {
+		req.Header.Set("X-Auth-Token", c.cfg.Token)
+	}
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, true, err
 	}
@@ -106,10 +275,12 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 
 // pace blocks until at least Rate has passed since the previous request.
 func (c *Client) pace() {
-	if c.Rate <= 0 {
+	if c.cfg.Rate <= 0 {
 		return
 	}
-	if wait := c.Rate - time.Since(c.last); wait > 0 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if wait := c.cfg.Rate - time.Since(c.last); wait > 0 {
 		time.Sleep(wait)
 	}
 	c.last = time.Now()
@@ -121,80 +292,4 @@ func backoff(attempt int) time.Duration {
 		d = 5 * time.Second
 	}
 	return d
-}
-
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on footballdata.com. It is a stand-in for the typed records you
-// will model from the real footballdata endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `footballdata cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
-}
-
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
-	if err != nil {
-		return nil, err
-	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
-}
-
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
-	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out, nil
-}
-
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
-	}
-	return s
 }
